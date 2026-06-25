@@ -1,0 +1,108 @@
+name: Deploy Static (S3 + CloudFront)
+
+# ─────────────────────────────────────────────────────────────────────────
+# SiteFlow marketing site — apex deploy to S3 + CloudFront
+#
+# Trigger:
+#   push to `main`   → build Next.js static export, sync to S3, invalidate CF
+#
+# Single-environment: marketing site is small + low-stakes, main is prod.
+# If a staging URL is ever wanted later, add a uat branch trigger + uat
+# bucket + uat CF distribution (mirror the product frontend pattern).
+#
+# Build output: Next.js static export emits to ./out/ when next.config.ts
+# has `output: 'export'`. Inside ./out/:
+#   - hash-named JS/CSS bundles under /_next/static/   → cache-control: immutable
+#   - index.html + per-page HTML                       → cache-control: no-cache
+#                                                        (so updates are visible
+#                                                         instantly, no CF invalidate
+#                                                         needed for old visitors)
+#
+# OIDC: siteflowapps is a Free GitHub org → no GitHub Environments on private
+# repos. Trust is ref-based: refs/heads/main only. The siteflow-website-deploy
+# IAM role's trust policy enforces this (see terraform/marketing_site.tf).
+# ─────────────────────────────────────────────────────────────────────────
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE: arn:aws:iam::328815106018:role/siteflow-marketing-site-deploy
+  S3_BUCKET: siteflow-marketing-site-328815106018
+  CF_DIST: E1WASS6955Y10A
+  # CF default URL (use this to verify before DNS cutover): d2vme71b5boupb.cloudfront.net
+
+jobs:
+  deploy-static:
+    name: Build, sync to S3, invalidate CloudFront
+    runs-on: ubuntu-latest
+
+    # NOTE: no `environment:` keyword — siteflowapps Free org doesn't allow
+    # Environments on private repos. OIDC trust uses ref-based subs.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-${{ github.run_id }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (Next.js static export → ./out/)
+        run: npm run build
+
+      - name: Sync ./out/ to S3
+        env:
+          BUCKET: ${{ env.S3_BUCKET }}
+        run: |
+          set -euo pipefail
+          # Immutable bundles under /_next/static — cache forever at edge.
+          aws s3 sync ./out/ "s3://$BUCKET/" \
+            --delete \
+            --cache-control "public, max-age=31536000, immutable" \
+            --exclude "*.html" \
+            --exclude "*.txt" \
+            --exclude "*.xml" \
+            --exclude "*.json"
+          # HTML / text / xml / json — short cache so updates are visible.
+          aws s3 sync ./out/ "s3://$BUCKET/" \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --exclude "*" \
+            --include "*.html" \
+            --include "*.txt" \
+            --include "*.xml" \
+            --include "*.json" \
+            --content-type-by-extension
+
+      - name: Invalidate CloudFront
+        env:
+          DIST: ${{ env.CF_DIST }}
+        run: |
+          set -euo pipefail
+          INVAL=$(aws cloudfront create-invalidation \
+            --distribution-id "$DIST" \
+            --paths "/*" \
+            --query 'Invalidation.Id' --output text)
+          echo "Invalidation: $INVAL"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$DIST" \
+            --id "$INVAL"
+          echo "✅ Deployed siteflow.tech via CloudFront distribution $DIST"
