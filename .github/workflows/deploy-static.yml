@@ -83,14 +83,14 @@ jobs:
             --exclude "*.xml" \
             --exclude "*.json"
           # HTML / text / xml / json — short cache so updates are visible.
+          # aws s3 sync auto-detects content type by extension (it's not a CLI flag).
           aws s3 sync ./out/ "s3://$BUCKET/" \
             --cache-control "no-cache, no-store, must-revalidate" \
             --exclude "*" \
             --include "*.html" \
             --include "*.txt" \
             --include "*.xml" \
-            --include "*.json" \
-            --content-type-by-extension
+            --include "*.json"
 
       - name: Invalidate CloudFront
         env:
